@@ -23,6 +23,9 @@ Axes: z = front/back (front = -z), y = neck, x = lateral.  Input files are read 
 
 usage:  python balloon_imp_1s_kh_direct.py              (all three runs)
         python balloon_imp_1s_kh_direct.py --plot-only  (re-plot from results/balloon_imp_1s/balloon_imp_1s.npz)
+        python balloon_imp_1s_kh_direct.py --grid       (3 x 3: peaks near 440 / 530 / 1000 Hz x r = 0.8 / 1.0 / 1.25
+                                                         -> balloon_imp_1s_grid[_common][_gray].png/.pdf, _grid.txt)
+        python balloon_imp_1s_kh_direct.py --grid --plot-only
 env:    BAL_MAXFRAMES=N  smoke test on the first N frames
 out:    results/balloon_imp_1s/  X_<run>.npz, balloon_imp_1s.npz, balloon_imp_1s.png, balloon_imp_1s_common.png,
         balloon_imp_1s.txt
@@ -43,6 +46,10 @@ ap.add_argument("--pdf", choices=["raster", "vector", "none"], default="raster",
                 help="PDF output (2026-11-10): raster = balloon surface as a PDF_DPI image, text/axes/colour bar vector; "
                      "vector = everything vector (large file); none = PNG only")
 ap.add_argument("--pdf-dpi", type=int, default=300, help="resolution of the rasterized balloon surface in the PDF")
+ap.add_argument("--grid", action="store_true",
+                help="3 x 3 figure: rows = peaks near 440 / 530 / 1000 Hz, columns = r = 0.8 / 1.0 / 1.25")
+ap.add_argument("--grid-freqs", default=None,
+                help="override the 9 grid peak freqs, comma separated, run-major (r0.8: 440,530,1000-band, r1.0: ..., r1.25: ...)")
 args = ap.parse_args()
 
 RUNS = [("r0p8",  "r = 0.8",  "sanshin_force_imp_real_shin50x40mm_fb8mm_s1"),
@@ -50,6 +57,8 @@ RUNS = [("r0p8",  "r = 0.8",  "sanshin_force_imp_real_shin50x40mm_fb8mm_s1"),
         ("r1p25", "r = 1.25", "sanshin_force_imp_t12k_btr1p25_real_shin50x40mm_fb8mm_s1")]
 RHO, C0 = 1.2041, 343.0
 PEAK_BAND = (900.0, 1200.0)
+GRID_BANDS = [(400.0, 480.0), (490.0, 580.0), (900.0, 1200.0)]   # --grid: peak search bands (rows of the figure)
+GRID_BAND_NAMES = ["440 Hz", "530 Hz", "1000 Hz"]
 DEFAULT_FREQS = (1117.9991, 1052.9992, 1001.9992)   # front on-axis peaks r = 0.8 / 1.0 / 1.25 (used if obsmat is absent)
 DF_SENS = 1.0                     # +- this offset [Hz] for the sensitivity check
 BLOCK = 256                       # frames per streaming block
@@ -181,6 +190,130 @@ def dft_run(tag, F):
             log(f"    DFT {n0}/{nfr}  {time.time()-t0:.0f}s")
     log(f"    DFT done {nfr} frames x {npt} pts, {time.time()-t0:.0f}s")
     return XP, XU, dts, nfr
+
+
+# ------------------------------------------------------------------ 3 x 3 grid: (440 / 530 / 1000 Hz peaks) x (r = 0.8 / 1.0 / 1.25)
+def grid_peak_freqs():
+    """peak f0 [run][band]: largest local max of the front on-axis spectrum in each GRID_BANDS band.
+    Source: obsmat (transfer |H|) if present, else |FFT| of <tag>_front_obs_pressure.npy (1 Hz resolution, 1.0 s)."""
+    from scipy.signal import find_peaks
+    if args.grid_freqs:
+        v = [float(x) for x in args.grid_freqs.split(",")]
+        assert len(v) == 9, "--grid-freqs needs 9 values (run-major: r0.8 x3 bands, r1.0 x3, r1.25 x3)"
+        return [v[3*i:3*i+3] for i in range(3)]
+    spec = []
+    if os.path.exists(args.obsmat):
+        import scipy.io as sio
+        d = sio.loadmat(args.obsmat, squeeze_me=True, struct_as_record=False)
+        spec = [(d["fs_"], d["H"][i].front) for i in range(3)]
+        src = os.path.basename(args.obsmat)
+    else:
+        for run, lab, tag in RUNS:
+            p = np.load(os.path.join(args.base, tag + "_front_obs_pressure.npy")).astype(np.float64)
+            dt = json.load(open(os.path.join(args.base, tag + "_summary.json")))["summary"]["params"]["dt"]
+            spec.append((np.fft.rfftfreq(len(p), dt), 20*np.log10(np.abs(np.fft.rfft(p)) + 1e-30)))
+        src = "front_obs_pressure.npy"
+    out = []
+    for i, (fr, y) in enumerate(spec):
+        row = []
+        for (bl, bh), bname in zip(GRID_BANDS, GRID_BAND_NAMES):
+            sel = (fr >= bl) & (fr <= bh); yy = y[sel]; ff = fr[sel]
+            pk, _ = find_peaks(yy); j = pk[np.argmax(yy[pk])]
+            row.append(float(ff[j]))
+            log(f"  {RUNS[i][1]} / {bname}: front peak {ff[j]:.4f} Hz  ({src})")
+        out.append(row)
+    return out
+
+
+def run_grid():
+    NPZG = os.path.join(args.out, "balloon_imp_1s_grid.npz")
+    if not args.plot_only:
+        err = selftest()
+        assert err < 1e-2, "KH self test failed"
+        F0 = grid_peak_freqs()
+        A_all, F_all, lines = [], [], ["# 1.0 s impulse runs (s1): KH far field at the peaks near 440 / 530 / 1000 Hz",
+                                       "# run  band  f [Hz] | DI [dB] | F/B hemisphere [dB] | F/B on axis [dB] | "
+                                       "P_far/P_surf | direction of max (x, y, z; front = -z)"]
+        for (run, lab, tag), f0s in zip(RUNS, F0):
+            log(f"{run}: {tag}  f0 = {np.round(f0s, 3)} Hz")
+            coords = np.load(os.path.join(args.base, tag + "_farfield_surface_coords.npy")).astype(np.float64)
+            normals = np.load(os.path.join(args.base, tag + "_farfield_surface_normals.npy")).astype(np.float64)
+            meta = json.load(open(os.path.join(args.base, tag + "_farfield_surface.json")))
+            wdA = face_weights(coords)*float(meta["surface_element_area_m2"])
+            F = list(f0s)                                    # one DFT bin per band (centre only)
+            xf = os.path.join(args.out, f"X_{run}_grid.npz")
+            if os.path.exists(xf) and not MAXFR and np.allclose(np.load(xf)["F"], F):
+                zz = np.load(xf); XP, XU = zz["XP"], zz["XU"]
+            else:
+                XP, XU, dts, nfr = dft_run(tag, F)
+                if not MAXFR:
+                    np.savez(xf, XP=XP.astype(np.complex64), XU=XU.astype(np.complex64), F=np.array(F), nfr=nfr, dts=dts)
+            A = []
+            for j, (f, bname) in enumerate(zip(F, GRID_BAND_NAMES)):
+                a = kh_far(XP[j], XU[j], coords, normals, wdA, f); A.append(a)
+                m = metrics(a, XP[j], XU[j], wdA)
+                s = (f"{run:6s} {bname:>7s} {f:9.3f} | {m['DI']:5.2f} | {m['FB']:+6.2f} | {m['FBax']:+6.2f} | "
+                     f"{m['ratio']:.4f} | {np.round(m['dmax'], 2)}")
+                log("   ", s); lines.append(s)
+            A_all.append(np.array(A)); F_all.append(F)
+        np.savez(NPZG, A=np.array(A_all), F=np.array(F_all), labs=np.array([r[1] for r in RUNS]),
+                 bands=np.array(GRID_BAND_NAMES), maxfr=MAXFR)
+        if MAXFR: lines.insert(0, f"# SMOKE TEST: first {MAXFR} frames only")
+        open(os.path.join(args.out, "balloon_imp_1s_grid.txt"), "w", encoding="utf-8").write("\n".join(lines) + "\n")
+
+    # ---- plot: rows = bands (440 / 530 / 1000 Hz), columns = r (0.8 / 1.0 / 1.25)
+    import matplotlib; matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib import cm, colors
+    zg = np.load(NPZG)
+    A, F, labs, bands = zg["A"], zg["F"], zg["labs"], zg["bands"]   # A: (run, band, ndir), F: (run, band)
+    I = np.abs(A)**2
+    TH2 = np.concatenate([TH, TH[:, :1]], 1); PH2 = np.concatenate([PH, PH[:, :1] + 2*np.pi], 1)
+    norm = colors.Normalize(-RANGE_DB, 0)
+    g = np.linspace(0.15, 0.90, 256)
+    cmaps = {"": cm.viridis, "_gray": colors.ListedColormap(np.stack([g, g, g], 1))}
+    plt.rcParams.update({"font.size": 13, "pdf.fonttype": 42})
+    # own = each balloon normalised by its own max; common = common reference within each frequency row
+    for (suf, cmap), mode in [(c, m) for c in cmaps.items() for m in ("own", "common")]:
+        fig = plt.figure(figsize=(16, 16))
+        for b in range(3):                     # row
+            Irow = I[:, b].max()
+            for i in range(3):                 # column
+                Ii = I[i, b].reshape(NTH, NPH); Ii = np.concatenate([Ii, Ii[:, :1]], 1)
+                L = 10*np.log10(Ii/(Ii.max() if mode == "own" else Irow))
+                Lc = np.maximum(L, -RANGE_DB); R = (Lc + RANGE_DB)/RANGE_DB
+                X = R*np.sin(TH2)*np.cos(PH2); Y = R*np.sin(TH2)*np.sin(PH2); Z = R*np.cos(TH2)
+                ax = fig.add_subplot(3, 3, 3*b + i + 1, projection="3d")
+                surf = ax.plot_surface(-Z, X, Y, facecolors=cmap(norm(Lc)), rstride=1, cstride=1, linewidth=0,
+                                       antialiased=False, shade=False)
+                surf.set_rasterized(args.pdf == "raster")
+                for v, txt in [((1.25, 0, 0), "Front (-z)"), ((0, 1.25, 0), "Lateral x"), ((0, 0, 1.25), "Neck y")]:
+                    ax.plot([0, v[0]], [0, v[1]], [0, v[2]], color="0.35", lw=0.9)
+                    ax.text(*[1.08*c for c in v], txt, fontsize=10)
+                ax.set_xlim(-1, 1); ax.set_ylim(-1, 1); ax.set_zlim(-1, 1); ax.set_box_aspect((1, 1, 1))
+                ax.set_axis_off(); ax.view_init(elev=20, azim=-60)
+                ttl = (f"{labs[i]}\n" if b == 0 else "") + f"{F[i, b]:.0f} Hz"
+                if mode == "common": ttl += f"  (max {10*np.log10(I[i, b].max()/Irow):+.1f} dB)"
+                ax.set_title(ttl, fontsize=14 if b == 0 else 12)
+        # row labels on the left
+        for b in range(3):
+            fig.text(0.06, 0.80 - 0.29*b, str(bands[b]), fontsize=17, fontweight="bold", ha="center", va="center",
+                     rotation=90)
+        sm = cm.ScalarMappable(norm=norm, cmap=cmap)
+        cb = fig.colorbar(sm, ax=fig.axes, shrink=0.4, pad=0.04)
+        cb.set_label("10 log10(I / I_max) [dB]" if mode == "own" else "10 log10(I / I_max,row) [dB]")
+        name = ("balloon_imp_1s_grid" if mode == "own" else "balloon_imp_1s_grid_common") + suf + ".png"
+        fig.savefig(os.path.join(args.out, name), dpi=150, bbox_inches="tight")
+        log("saved", name)
+        if args.pdf != "none":
+            pname = name.replace(".png", ".pdf")
+            fig.savefig(os.path.join(args.out, pname), dpi=args.pdf_dpi, bbox_inches="tight")
+            log("saved", pname)
+        plt.close(fig)
+
+
+if args.grid:
+    run_grid(); sys.exit(0)
 
 
 # ------------------------------------------------------------------ main computation

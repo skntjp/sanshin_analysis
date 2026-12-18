@@ -35,8 +35,12 @@ COURANT = 0.85
 SANSHIN_BOX_REFERENCE_COURANT = 0.99
 SIM_TIME = 0.30
 
-PML_WIDTH = 50
-PML_STRENGTH = 0.04
+# 外周の吸収層: 分離型 PML (Berenger 1994 / Liu & Tao 1997). p = px + py + pz に分け, 各成分と u_i を
+# その軸方向の sigma_i(x_i) だけで減衰させる. sigma = sigma_max (d / L)^PML_ORDER,
+# sigma_max = -(PML_ORDER + 1) c ln(PML_R0) / (2 L)  (L = PML_WIDTH * dx, 外周は剛壁)
+PML_WIDTH = 50          # 層の厚み [セル]
+PML_ORDER = 3           # sigma 分布の次数
+PML_R0 = 1e-6           # 垂直入射の理論反射率 (層を往復したときの振幅比)
 
 # 膜サイズ (x: 横, y: 棹方向). dx = dy = 2 mm で膜は奇数セルに丸められる (build_geometry)
 MEMBRANE_SIZE_X_M = 0.156
@@ -189,6 +193,7 @@ NAME_DEFAULT_BRIDGE_WIDTH_M = 0.016
 NAME_DEFAULT_SHIN_M = (16e-3, 18e-3)          # (x, z)
 NAME_DEFAULT_BAFFLE_TYPE = "finite"
 NAME_DEFAULT_SIDE_WALL_THICKNESS_M = 20e-3
+NAME_DEFAULT_PML_WIDTH = 50                   # [セル]
 
 
 def _same(a: float, b: float) -> bool:
@@ -233,6 +238,12 @@ def _baffle_tag(baffle_type: str, side_wall_thickness_m: float) -> str | None:
     raise ValueError(f"unknown baffle type for output naming: {baffle_type}")
 
 
+def _pml_tag(pml_width: int) -> str | None:
+    if int(pml_width) == NAME_DEFAULT_PML_WIDTH:
+        return None
+    return f"pml{int(pml_width)}"
+
+
 def _sim_time_tag(sim_time_sec: float) -> str | None:
     if abs(sim_time_sec - 0.3) < 1e-9:
         return None
@@ -254,6 +265,7 @@ def build_output_stem(
     side_wall_thickness_m: float = NAME_DEFAULT_SIDE_WALL_THICKNESS_M,
     body_depth_m: float = NAME_DEFAULT_BODY_DEPTH_M,
     bridge_width_m: float = NAME_DEFAULT_BRIDGE_WIDTH_M,
+    pml_width: int = NAME_DEFAULT_PML_WIDTH,
 ) -> str:
     parts = ["sanshin_force", _source_tag(input_mode)]
     for tag in (
@@ -266,6 +278,7 @@ def build_output_stem(
         _koma_tag(koma_position),
         _shin_tag(enable_shin, shin_x_m, shin_z_m),
         _baffle_tag(baffle_type, side_wall_thickness_m),
+        _pml_tag(pml_width),
         _sim_time_tag(sim_time_sec),
     ):
         if tag:
@@ -288,6 +301,7 @@ OUTPUT_STEM = build_output_stem(
     side_wall_thickness_m=SIDE_WALL_THICKNESS_M,
     body_depth_m=BODY_DEPTH_M,
     bridge_width_m=BRIDGE_WIDTH_M,
+    pml_width=PML_WIDTH,
 )
 OUTPUT_NPY = DEFAULT_OUTPUT_DIR / f"{OUTPUT_STEM}.npy"
 OUTPUT_JSON_PATH = DEFAULT_OUTPUT_DIR / f"{OUTPUT_STEM}_summary.json"
@@ -416,19 +430,68 @@ def post_drive_analysis(histories: dict, t_axis: np.ndarray, dt: float) -> dict:
     return result
 
 
-def make_sponge(shape, width: int, strength: float) -> np.ndarray:
-    arr = np.ones(shape, dtype=np.float32)
+# 吸収層の係数の並び (update_velocity / update_pressure の ab 引数)
+ABSORBER_KEYS = ("a_ux", "b_ux", "a_uy", "b_uy", "a_uz", "b_uz", "a_px", "b_px", "a_py", "b_py", "a_pz", "b_pz")
+
+
+def pml_sigma_1d(n: int, width: int, d: float, order: float, r0: float, c: float, faces: bool) -> np.ndarray:
+    """1 軸分の PML 減衰率 sigma [1/s]. faces=False: セル中心 (p, n 点), True: 面 (u, n+1 点, 位置 i-0.5).
+    層の内側の境界は面 width と面 n-width. そこからの深さ dep [セル] で sigma = sigma_max (dep/width)^order."""
+    x = (np.arange(n + 1, dtype=np.float64) - 0.5) if faces else np.arange(n, dtype=np.float64)
     if width <= 0:
-        return arr
-    grids = np.meshgrid(*[np.arange(n, dtype=np.float32) for n in shape], indexing="ij")
-    dist = None
-    for axis, grid in enumerate(grids):
-        n = shape[axis]
-        axis_dist = np.minimum(grid, (n - 1) - grid)
-        dist = axis_dist if dist is None else np.minimum(dist, axis_dist)
-    edge = np.clip((width - dist) / width, 0.0, 1.0)
-    arr *= np.exp(-strength * edge * edge).astype(np.float32)
-    return arr
+        return np.zeros_like(x)
+    lo = (width - 0.5) - x
+    hi = x - (n - width - 0.5)
+    dep = np.clip(np.maximum(lo, hi), 0.0, float(width))
+    sigma_max = -(order + 1.0) * c * math.log(r0) / (2.0 * width * d)
+    return sigma_max * (dep / width) ** order
+
+
+def build_pml(shape, width, spacing, dt, c, order=3.0, r0=1e-6, device="cpu"):
+    """PML の係数 (ABSORBER_KEYS の順の tuple) と説明 dict を返す.
+    u_new = a_u * u - b_u * (dt/rho) grad p,   p_i_new = a_p * p_i - b_p * K dt d(u_i)/dx_i,   p = sum p_i.
+    a = (1 - sigma dt/2)/(1 + sigma dt/2), b = 1/(1 + sigma dt/2) の 1 次元分布 (ブロードキャスト)."""
+    out = []
+    sig_max = []
+    for axis, (n, d) in enumerate(zip(shape, spacing)):
+        view = [1, 1, 1]
+        pair = {}
+        for faces in (True, False):
+            sig = pml_sigma_1d(n, width, d, order, r0, c, faces)
+            a = (1.0 - 0.5 * sig * dt) / (1.0 + 0.5 * sig * dt)
+            b = 1.0 / (1.0 + 0.5 * sig * dt)
+            view[axis] = sig.size
+            pair[faces] = tuple(torch.from_numpy(v.astype(np.float32)).reshape(view).to(device) for v in (a, b))
+        out.append(pair)
+        sig_max.append(float(pml_sigma_1d(n, width, d, order, r0, c, True).max()))
+    ab = (*out[0][True], *out[1][True], *out[2][True], *out[0][False], *out[1][False], *out[2][False])
+    info = {"type": "pml", "width_cells": int(width), "order": float(order), "r0": float(r0),
+            "sigma_max_per_s": sig_max, "sigma_max_dt": [v * dt for v in sig_max]}
+    return ab, info
+
+
+def update_velocity(p, ux, uy, uz, ab, nx: int, ny: int, nz: int, dx: float, dy: float, dz: float,
+                    dt: float, rho_air: float):
+    """空気の粒子速度の更新 (吸収層込み). 外周の面は剛壁 (u = 0)."""
+    a_ux, b_ux, a_uy, b_uy, a_uz, b_uz = ab[:6]
+    ux[1:nx, :, :] = a_ux[1:nx] * ux[1:nx, :, :] - b_ux[1:nx] * ((dt / (rho_air * dx)) * (p[1:, :, :] - p[:-1, :, :]))
+    uy[:, 1:ny, :] = a_uy[:, 1:ny] * uy[:, 1:ny, :] - b_uy[:, 1:ny] * ((dt / (rho_air * dy)) * (p[:, 1:, :] - p[:, :-1, :]))
+    uz[:, :, 1:nz] = a_uz[:, :, 1:nz] * uz[:, :, 1:nz] - b_uz[:, :, 1:nz] * ((dt / (rho_air * dz)) * (p[:, :, 1:] - p[:, :, :-1]))
+    ux[0, :, :] = 0.0; ux[nx, :, :] = 0.0
+    uy[:, 0, :] = 0.0; uy[:, ny, :] = 0.0
+    uz[:, :, 0] = 0.0; uz[:, :, nz] = 0.0
+
+
+def update_pressure(p, px, py, pz, ux, uy, uz, ab, air, dx: float, dy: float, dz: float, dt: float, k_air: float):
+    """音圧の更新 (吸収層込み). p = (px + py + pz) * air. 吸収層の外では a = b = 1 なので通常の更新と同じ."""
+    a_px, b_px, a_py, b_py, a_pz, b_pz = ab[6:]
+    px.mul_(a_px).sub_(b_px * ((k_air * dt / dx) * (ux[1:, :, :] - ux[:-1, :, :])))
+    py.mul_(a_py).sub_(b_py * ((k_air * dt / dy) * (uy[:, 1:, :] - uy[:, :-1, :])))
+    pz.mul_(a_pz).sub_(b_pz * ((k_air * dt / dz) * (uz[:, :, 1:] - uz[:, :, :-1])))
+    if air is None:
+        p.copy_(px + py + pz)
+    else:
+        p.copy_((px + py + pz) * air)
 
 
 def centered_patch(total_cells: int, patch_cells: int):
@@ -1212,21 +1275,20 @@ def run_simulation(args):
 
     air_mask_np = geom["air_mask"].astype(np.float32)
     ux_mask_np, uy_mask_np, uz_mask_np = make_face_masks(geom["air_mask"])
-    sponge_p_np = make_sponge((nx, ny, nz), args.pml_width, args.pml_strength) * air_mask_np
-    sponge_ux_np = make_sponge((nx + 1, ny, nz), args.pml_width, args.pml_strength) * ux_mask_np.astype(np.float32)
-    sponge_uy_np = make_sponge((nx, ny + 1, nz), args.pml_width, args.pml_strength) * uy_mask_np.astype(np.float32)
-    sponge_uz_np = make_sponge((nx, ny, nz + 1), args.pml_width, args.pml_strength) * uz_mask_np.astype(np.float32)
+    ab, absorber_info = build_pml(
+        (nx, ny, nz), int(args.pml_width), (dx, dy, dz), dt, C_AIR,
+        order=args.pml_order, r0=args.pml_r0, device=device0,
+    )
 
     air = torch.from_numpy(air_mask_np).to(device=device0)
     ux_mask = torch.from_numpy(ux_mask_np).to(device=device0)
     uy_mask = torch.from_numpy(uy_mask_np).to(device=device0)
     uz_mask = torch.from_numpy(uz_mask_np).to(device=device0)
-    sponge_p = torch.from_numpy(sponge_p_np).to(device=device0)
-    sponge_ux = torch.from_numpy(sponge_ux_np).to(device=device0)
-    sponge_uy = torch.from_numpy(sponge_uy_np).to(device=device0)
-    sponge_uz = torch.from_numpy(sponge_uz_np).to(device=device0)
 
     p = torch.zeros((nx, ny, nz), dtype=torch.float32, device=device0)
+    px = torch.zeros_like(p)   # p = px + py + pz (吸収層用の分離成分)
+    py = torch.zeros_like(p)
+    pz = torch.zeros_like(p)
     ux = torch.zeros((nx + 1, ny, nz), dtype=torch.float32, device=device0)
     uy = torch.zeros((nx, ny + 1, nz), dtype=torch.float32, device=device0)
     uz = torch.zeros((nx, ny, nz + 1), dtype=torch.float32, device=device0)
@@ -1302,6 +1364,7 @@ def run_simulation(args):
     print(f"--- Simulation start (Single GPU) ---")
     print(f"Grid: {nx} x {ny} x {nz}, dt={dt:.3e} s, nt={nt}, device={device0}")
     print(f"Baffle: {geom['baffle_type']}  side_wall={geom['side_wall']}")
+    print(f"Absorber: {absorber_info}")
     print(f"Koma position: {koma_label}  bridge_y_local={bridge_y_local}  (global y={my0+bridge_y_local})")
     print(f"Bridge force scale: {args.bridge_force_scale:.3e} N/m  accel_per_drive: {accel_per_drive:.3e} m/s^2/m")
     sleep_budget = (nt // cool_every_steps) * cool_sleep_sec if cool_every_steps > 0 else 0.0
@@ -1373,7 +1436,7 @@ def run_simulation(args):
             drive_val = drive_tensor[step]
             delta_p_front, delta_p_back = compiled_core_step(
                 p, ux, uy, uz, w_front, v_front, w_back, v_back,
-                air, ux_mask, uy_mask, uz_mask, sponge_p, sponge_ux, sponge_uy, sponge_uz,
+                air, ux_mask, uy_mask, uz_mask, px, py, pz, ab,
                 drive_val, nx, ny, nz, dx, dy, dz, dt, RHO_AIR, K_AIR, sigma_s,
                 args.tension, args.back_tension_ratio, args.membrane_damping, args.back_membrane_damping,
                 accel_per_drive, mx0, mx1, my0, my1, zf, zb, bridge_x_l, bridge_x_r, bridge_y_local
@@ -1463,6 +1526,7 @@ def run_simulation(args):
             "dx": dx, "dy": dy, "dz": dz,
             "dt": dt, "nt": nt, "sim_time": nt * dt,
             "courant": args.courant,
+            "absorber": absorber_info,
             "membrane_size_m": [float(args.membrane_size[0]), float(args.membrane_size[1])],   # (x, y), 指定値
             "membrane_size_actual_m": [float(geom["mem_cells_x"] * dx), float(geom["mem_cells_y"] * dy)],
             "body_depth_m": args.body_depth,
@@ -1546,7 +1610,8 @@ def build_config():
         sanshin_box_reference_courant=SANSHIN_BOX_REFERENCE_COURANT,
         sim_time=SIM_TIME,
         pml_width=PML_WIDTH,
-        pml_strength=PML_STRENGTH,
+        pml_order=PML_ORDER,
+        pml_r0=PML_R0,
         membrane_size=(MEMBRANE_SIZE_X_M, MEMBRANE_SIZE_Y_M),
         body_depth=BODY_DEPTH_M,
         enable_shin=ENABLE_SHIN,
@@ -1603,7 +1668,7 @@ def build_config():
     )
 def fdtd_core_step(
     p, ux, uy, uz, w_front, v_front, w_back, v_back,
-    air, ux_mask, uy_mask, uz_mask, sponge_p, sponge_ux, sponge_uy, sponge_uz,
+    air, ux_mask, uy_mask, uz_mask, px, py, pz, ab,
     drive_val, nx, ny, nz, dx, dy, dz, dt, rho_air, k_air, sigma_s,
     tension, back_tension_ratio, membrane_damping, back_membrane_damping,
     accel_per_drive, mx0, mx1, my0, my1, zf, zb, bridge_x_l, bridge_x_r, bridge_y_local
@@ -1631,29 +1696,14 @@ def fdtd_core_step(
     v_front[0, :] = 0.0; v_front[-1, :] = 0.0; v_front[:, 0] = 0.0; v_front[:, -1] = 0.0
     v_back[0, :]  = 0.0; v_back[-1, :]  = 0.0; v_back[:, 0]  = 0.0; v_back[:, -1]  = 0.0
 
-    ux[1:nx, :, :] -= (dt / (rho_air * dx)) * (p[1:, :, :] - p[:-1, :, :])
-    uy[:, 1:ny, :] -= (dt / (rho_air * dy)) * (p[:, 1:, :] - p[:, :-1, :])
-    uz[:, :, 1:nz] -= (dt / (rho_air * dz)) * (p[:, :, 1:] - p[:, :, :-1])
-
-    ux[0, :, :] = 0.0; ux[nx, :, :] = 0.0
-    uy[:, 0, :] = 0.0; uy[:, ny, :] = 0.0
-    uz[:, :, 0] = 0.0; uz[:, :, nz] = 0.0
+    update_velocity(p, ux, uy, uz, ab, nx, ny, nz, dx, dy, dz, dt, rho_air)
 
     uz[mx0:mx1, my0:my1, zf] = v_front
     uz[mx0:mx1, my0:my1, zb] = v_back
 
     ux *= ux_mask; uy *= uy_mask; uz *= uz_mask
-    ux *= sponge_ux; uy *= sponge_uy; uz *= sponge_uz
 
-    div = (
-        (ux[1:, :, :] - ux[:-1, :, :]) / dx
-        + (uy[:, 1:, :] - uy[:, :-1, :]) / dy
-        + (uz[:, :, 1:] - uz[:, :, :-1]) / dz
-    )
-
-    p -= (k_air * dt) * div
-    p *= sponge_p
-    p *= air
+    update_pressure(p, px, py, pz, ux, uy, uz, ab, air, dx, dy, dz, dt, k_air)
 
     return delta_p_front, delta_p_back
 

@@ -68,6 +68,7 @@ EXPECTED_FIXED = {
     "MEMBRANE_SIZE_Y_M": 0.162,
     "BODY_DEPTH_M": 0.080,
     "BRIDGE_WIDTH_M": 0.016,
+    "PML_WIDTH": 50,
     "MEMBRANE_DAMPING": 10.0,
     "BACK_MEMBRANE_DAMPING": 10.0,
     "MEMBRANE_THICKNESS_M": 0.0006,
@@ -132,6 +133,7 @@ def apply_params(mod, tension, ratio, input_mode):
         side_wall_thickness_m=mod.SIDE_WALL_THICKNESS_M,
         body_depth_m=mod.BODY_DEPTH_M,
         bridge_width_m=mod.BRIDGE_WIDTH_M,
+        pml_width=mod.PML_WIDTH,
     )
     out = mod.DEFAULT_OUTPUT_DIR
     mod.OUTPUT_STEM = stem

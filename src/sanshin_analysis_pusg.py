@@ -38,8 +38,10 @@ SIM_TIME = 0.30
 PML_WIDTH = 50
 PML_STRENGTH = 0.04
 
-MEMBRANE_SIZE_M = 0.20
-BODY_DEPTH_M = 0.10
+# 膜サイズ (x: 横, y: 棹方向). dx = dy = 2 mm で膜は奇数セルに丸められる (build_geometry)
+MEMBRANE_SIZE_X_M = 0.156
+MEMBRANE_SIZE_Y_M = 0.162
+BODY_DEPTH_M = 0.080
 MEMBRANE_TENSION = 15000.0
 BACK_TENSION_RATIO = 0.8
 MEMBRANE_THICKNESS_M = 0.0006
@@ -54,13 +56,13 @@ BRIDGE_WIDTH_M = 0.016
 #   "finite":   胴の周囲のみ厚さ SIDE_WALL_THICKNESS_M の完全剛体の側壁とし, その外側は空気 (有限バッフル)
 # choices: "infinite", "finite"
 BAFFLE_TYPE = "finite"
-SIDE_WALL_THICKNESS_M = 0.008
+SIDE_WALL_THICKNESS_M = 20e-3
 
 # 心 (棹が胴内部を貫通する部分). 全反射の剛体として扱う
 # choices: True, False
 ENABLE_SHIN = True
-SHIN_X_M = 50e-3
-SHIN_Z_M = 40e-3
+SHIN_X_M = 16e-3
+SHIN_Z_M = 18e-3
 
 # choices: "center", "real"
 KOMA_POSITION = "real"
@@ -78,7 +80,7 @@ IMPULSE_PROFILE = "band_limited_sinc"
 IMPULSE_DISPLACEMENT_M = 0.001
 IMPULSE_CENTER_FREQ_HZ = 463.899
 IMPULSE_LOW_FREQ_HZ = 150.0
-IMPULSE_HIGH_FREQ_HZ = 1000.0
+IMPULSE_HIGH_FREQ_HZ = 2000.0
 IMPULSE_DELAY_SEC = 0.006
 IMPULSE_DURATION_SEC = 0.060
 IMPULSE_FADE_SEC = 0.004
@@ -120,7 +122,7 @@ ENABLE_COOLING_SLEEP = False
 COOL_EVERY_STEPS = 5
 COOL_SLEEP_SEC = 0.03
 # choices: True, False
-SAVE_FARFIELD_SURFACE = True
+SAVE_FARFIELD_SURFACE = False
 FARFIELD_SURFACE_HALF_EXTENT_M = 0.32
 FARFIELD_SURFACE_STRIDE = 2
 FARFIELD_SURFACE_SAVE_INTERVAL = 16
@@ -180,8 +182,42 @@ def _thickness_tag(thickness_m: float) -> str | None:
     return f"h{_compact_number(thickness_mm)}mm"
 
 
+# 出力ファイル名の基準寸法 (2026-12-18 時点の値). これと違うときだけファイル名にタグを付ける
+NAME_DEFAULT_MEMBRANE_SIZE_M = (0.156, 0.162)
+NAME_DEFAULT_BODY_DEPTH_M = 0.080
+NAME_DEFAULT_BRIDGE_WIDTH_M = 0.016
+NAME_DEFAULT_SHIN_M = (16e-3, 18e-3)          # (x, z)
+NAME_DEFAULT_BAFFLE_TYPE = "finite"
+NAME_DEFAULT_SIDE_WALL_THICKNESS_M = 20e-3
+
+
+def _same(a: float, b: float) -> bool:
+    return abs(float(a) - float(b)) < 1e-9
+
+
+def _membrane_size_tag(membrane_size_m) -> str | None:
+    sx, sy = membrane_size_m
+    if _same(sx, NAME_DEFAULT_MEMBRANE_SIZE_M[0]) and _same(sy, NAME_DEFAULT_MEMBRANE_SIZE_M[1]):
+        return None
+    return f"mem{_compact_number(sx * 1000.0)}x{_compact_number(sy * 1000.0)}mm"
+
+
+def _body_depth_tag(body_depth_m: float) -> str | None:
+    if _same(body_depth_m, NAME_DEFAULT_BODY_DEPTH_M):
+        return None
+    return f"d{_compact_number(body_depth_m * 1000.0)}mm"
+
+
+def _bridge_width_tag(bridge_width_m: float) -> str | None:
+    if _same(bridge_width_m, NAME_DEFAULT_BRIDGE_WIDTH_M):
+        return None
+    return f"bw{_compact_number(bridge_width_m * 1000.0)}mm"
+
+
 def _shin_tag(enable_shin: bool, shin_x_m: float, shin_z_m: float) -> str | None:
     if not enable_shin:
+        return "noshin"
+    if _same(shin_x_m, NAME_DEFAULT_SHIN_M[0]) and _same(shin_z_m, NAME_DEFAULT_SHIN_M[1]):
         return None
     return f"shin{_compact_number(shin_x_m * 1000.0)}x{_compact_number(shin_z_m * 1000.0)}mm"
 
@@ -189,8 +225,10 @@ def _shin_tag(enable_shin: bool, shin_x_m: float, shin_z_m: float) -> str | None
 def _baffle_tag(baffle_type: str, side_wall_thickness_m: float) -> str | None:
     kind = str(baffle_type).lower()
     if kind == "infinite":
-        return None
+        return "ib"
     if kind == "finite":
+        if kind == NAME_DEFAULT_BAFFLE_TYPE and _same(side_wall_thickness_m, NAME_DEFAULT_SIDE_WALL_THICKNESS_M):
+            return None
         return f"fb{_compact_number(side_wall_thickness_m * 1000.0)}mm"
     raise ValueError(f"unknown baffle type for output naming: {baffle_type}")
 
@@ -211,14 +249,20 @@ def build_output_stem(
     enable_shin: bool,
     shin_x_m: float,
     shin_z_m: float,
-    baffle_type: str = "infinite",
-    side_wall_thickness_m: float = 0.0,
+    membrane_size_m=NAME_DEFAULT_MEMBRANE_SIZE_M,
+    baffle_type: str = NAME_DEFAULT_BAFFLE_TYPE,
+    side_wall_thickness_m: float = NAME_DEFAULT_SIDE_WALL_THICKNESS_M,
+    body_depth_m: float = NAME_DEFAULT_BODY_DEPTH_M,
+    bridge_width_m: float = NAME_DEFAULT_BRIDGE_WIDTH_M,
 ) -> str:
     parts = ["sanshin_force", _source_tag(input_mode)]
     for tag in (
         _tension_tag(tension_n_m),
         _back_tension_ratio_tag(back_tension_ratio),
         _thickness_tag(thickness_m),
+        _membrane_size_tag(membrane_size_m),
+        _body_depth_tag(body_depth_m),
+        _bridge_width_tag(bridge_width_m),
         _koma_tag(koma_position),
         _shin_tag(enable_shin, shin_x_m, shin_z_m),
         _baffle_tag(baffle_type, side_wall_thickness_m),
@@ -237,10 +281,13 @@ OUTPUT_STEM = build_output_stem(
     koma_position=KOMA_POSITION,
     sim_time_sec=SIM_TIME,
     enable_shin=ENABLE_SHIN,
+    membrane_size_m=(MEMBRANE_SIZE_X_M, MEMBRANE_SIZE_Y_M),
     shin_x_m=SHIN_X_M,
     shin_z_m=SHIN_Z_M,
     baffle_type=BAFFLE_TYPE,
     side_wall_thickness_m=SIDE_WALL_THICKNESS_M,
+    body_depth_m=BODY_DEPTH_M,
+    bridge_width_m=BRIDGE_WIDTH_M,
 )
 OUTPUT_NPY = DEFAULT_OUTPUT_DIR / f"{OUTPUT_STEM}.npy"
 OUTPUT_JSON_PATH = DEFAULT_OUTPUT_DIR / f"{OUTPUT_STEM}_summary.json"
@@ -412,8 +459,10 @@ def build_geometry(
     enable_shin=False, shin_x_m=0.0, shin_z_m=0.0,
     baffle_type="infinite", side_wall_thickness_m=0.0,
 ):
-    mem_cells_x = max(5, int(round(membrane_size_m / dx)))
-    mem_cells_y = max(5, int(round(membrane_size_m / dy)))
+    # membrane_size_m: (x, y) [m] (スカラーなら正方形)
+    size_x_m, size_y_m = (membrane_size_m, membrane_size_m) if np.isscalar(membrane_size_m) else membrane_size_m
+    mem_cells_x = max(5, int(round(size_x_m / dx)))
+    mem_cells_y = max(5, int(round(size_y_m / dy)))
     if mem_cells_x % 2 == 0:
         mem_cells_x += 1
     if mem_cells_y % 2 == 0:
@@ -1054,7 +1103,7 @@ def build_membrane_history_layout(args, geom: dict, nt: int, dt: float, device) 
         "last_frame_sample_count": int(last_count),
         "membrane_grid_cells": [mem_nx, mem_ny],
         "membrane_spacing_m": [float(args.dx * stride), float(args.dy * stride)],
-        "membrane_size_m": float(args.membrane_size),
+        "membrane_size_m": [float(args.membrane_size[0]), float(args.membrane_size[1])],
         "membrane_origin_m": [
             float(-0.5 * (mem_nx - 1) * args.dx),
             float(-0.5 * (mem_ny - 1) * args.dy),
@@ -1414,7 +1463,8 @@ def run_simulation(args):
             "dx": dx, "dy": dy, "dz": dz,
             "dt": dt, "nt": nt, "sim_time": nt * dt,
             "courant": args.courant,
-            "membrane_size_m": args.membrane_size,
+            "membrane_size_m": [float(args.membrane_size[0]), float(args.membrane_size[1])],   # (x, y), 指定値
+            "membrane_size_actual_m": [float(geom["mem_cells_x"] * dx), float(geom["mem_cells_y"] * dy)],
             "body_depth_m": args.body_depth,
             "z_front_face": z_front_face,
             "z_back_face": z_back_face,
@@ -1497,7 +1547,7 @@ def build_config():
         sim_time=SIM_TIME,
         pml_width=PML_WIDTH,
         pml_strength=PML_STRENGTH,
-        membrane_size=MEMBRANE_SIZE_M,
+        membrane_size=(MEMBRANE_SIZE_X_M, MEMBRANE_SIZE_Y_M),
         body_depth=BODY_DEPTH_M,
         enable_shin=ENABLE_SHIN,
         shin_x=SHIN_X_M,

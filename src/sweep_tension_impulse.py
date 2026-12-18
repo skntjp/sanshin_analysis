@@ -26,7 +26,8 @@ Jupyter での使い方:
   全 run で幾何平均 T_g = sqrt(15000*12000) = 13416.4 N/m 固定、T_表 = T_g/sqrt(r)、T_裏 = T_g*sqrt(r)。
   report/31 の表では r = 1.00 だけ T = 13,500 N/m（T_g が 0.6 % 高い）だったが、ここでは r = 1 も
   T_g = 13416.4 N/m に合わせる。ここでは r = 0.80, 1.00, 1.25 の 3 条件を impulse / sound で回す。
-  共通: 有限バッフル 8 mm、心 50x40 mm、駒 real、減衰 表裏とも 10（本体の既定値のまま）
+  共通: 膜 156x162 mm、胴の深さ 80 mm、駒幅 16 mm、有限バッフル 20 mm、心 16x18 mm、駒 real、
+        減衰 表裏とも 10、計算時間 0.3 s（本体の既定値のまま）
 """
 import argparse
 import importlib.util
@@ -59,15 +60,19 @@ RUNS = [(label + suf, round(TG / math.sqrt(r), 1), r, mode)
 EXPECTED_FIXED = {
     "KOMA_POSITION": "real",
     "BAFFLE_TYPE": "finite",
-    "SIDE_WALL_THICKNESS_M": 0.008,
+    "SIDE_WALL_THICKNESS_M": 20e-3,
     "ENABLE_SHIN": True,
-    "SHIN_X_M": 50e-3,
-    "SHIN_Z_M": 40e-3,
+    "SHIN_X_M": 16e-3,
+    "SHIN_Z_M": 18e-3,
+    "MEMBRANE_SIZE_X_M": 0.156,
+    "MEMBRANE_SIZE_Y_M": 0.162,
+    "BODY_DEPTH_M": 0.080,
+    "BRIDGE_WIDTH_M": 0.016,
     "MEMBRANE_DAMPING": 10.0,
     "BACK_MEMBRANE_DAMPING": 10.0,
     "MEMBRANE_THICKNESS_M": 0.0006,
     "MEMBRANE_DENSITY_VOL": 1150.0,
-    "SIM_TIME": 1.00,
+    "SIM_TIME": 0.30,
     "SAVE_MEMBRANE_HISTORY": True,
     "SAVE_FARFIELD_SURFACE": False,
 }
@@ -122,8 +127,11 @@ def apply_params(mod, tension, ratio, input_mode):
         enable_shin=mod.ENABLE_SHIN,
         shin_x_m=mod.SHIN_X_M,
         shin_z_m=mod.SHIN_Z_M,
+        membrane_size_m=(mod.MEMBRANE_SIZE_X_M, mod.MEMBRANE_SIZE_Y_M),
         baffle_type=mod.BAFFLE_TYPE,
         side_wall_thickness_m=mod.SIDE_WALL_THICKNESS_M,
+        body_depth_m=mod.BODY_DEPTH_M,
+        bridge_width_m=mod.BRIDGE_WIDTH_M,
     )
     out = mod.DEFAULT_OUTPUT_DIR
     mod.OUTPUT_STEM = stem
